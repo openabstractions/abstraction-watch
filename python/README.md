@@ -22,9 +22,10 @@ Not on PyPI, and the name on PyPI is not ours.
     git clone https://github.com/openabstractions/abstraction-watch
     pip install ./abstraction-watch/python
 
-Python 3.9 or later. `abstraction_watch.py` is one file with no imports of ours,
-so copying it into a `_vendor/` directory of your own is an equally complete
-installation.
+Python 3.9 or later. `abstraction/watch/__init__.py` is one file with no imports of
+ours, so copying it into a `_vendor/` directory of your own is an equally complete
+installation. Import it as `abstraction.watch`; `abstraction_watch` is an alias
+of the same module.
 
 ## An example that runs
 
@@ -32,7 +33,7 @@ A source that says when it moved, and a listener that hears both the change and
 the quiet after it:
 
 ```python
-import abstraction_watch as watch
+from abstraction import watch
 
 progress = watch.push({"done": 0}, stamp="0", budget=0.5)
 progress.post({"done": 1 << 20}, stamp="1")

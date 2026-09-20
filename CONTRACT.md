@@ -151,6 +151,59 @@ what, and its consumer rereads. Held by
 [`go/dirs_end_test.go`](go/dirs_end_test.go) and
 [`go/dirs_windows_test.go`](go/dirs_windows_test.go).
 
+**[WATCH-D2]** `DirSource` is the debounced directory source: one
+`NewDirSource` call watches folders through `Dirs` and `Settle`. `Changes`
+carries one signal once the folders have been still for the settle budget,
+and signals coalesce. `Changes` closes when the source ends; `Err` is the
+cause, and it is nil after `Close`. `Mechanism` reports how this source learns
+of change (WATCH-S1). `Dirs` stays for callers that settle its channel
+themselves. Held by [`go/dirsource_test.go`](go/dirsource_test.go).
+
+**[WATCH-S2]** `DirSource` polls a folder on a remote or FUSE filesystem and
+declares `polled`, since platform notification there misses changes another
+machine or process makes. A remote folder is a UNC path, a drive Windows
+reports as `DRIVE_REMOTE`, or a path whose final path leads into a share on
+Windows; NFS, SMB, 9p or FUSE by `statfs` magic on Linux; a mount without
+`MNT_LOCAL` or of a FUSE type on macOS and the BSDs. Every folder is polled on
+a platform whose `DirsDeclared` is `none`. A polled folder's listing is read
+through `Poll` every `DefaultEvery`, and the first listing is read before
+`NewDirSource` returns. A source over local and remote folders polls the
+remote ones and declares `polled`. A polled folder that is absent while its
+parent can be read ends the source with `ErrRootGone`. Any other failed read,
+such as a share that is briefly unreachable, keeps polling and is told as a
+change once reads succeed. On Windows a polled read shares delete, so the
+machine serving the share can rename or delete the folder while it is
+watched. `DirsDeclared` keeps reporting the platform's `Dirs`. Held by [`go/dirs_polled_test.go`](go/dirs_polled_test.go),
+[`go/remote_windows_test.go`](go/remote_windows_test.go) and
+[`go/remote_linux_test.go`](go/remote_linux_test.go).
+
+**[WATCH-D3]** `DirHold` is the held directory source, for a caller that
+keeps what it read from named files and must see every change before it uses
+that again. `NativeDirHold` arms a notification on one local folder before it
+returns and runs no goroutine or timer. `Changed` takes what the platform has
+queued without waiting and reports a write, rename, removal, attribute or
+security change of a named file, or an overflow, made since the hold was made
+or `Changed` last reported one. On Windows a create, rename or removal is
+queued before the call that made it returns, and an in-place write is queued
+no later than the writer's handle closes. While a hold is open, Windows
+refuses to rename any folder above the held folder. A moved or removed
+folder, or a failed notification, ends the hold: `Changed` then always
+reports true and `Ended` reports true. A remote folder, and a platform without
+a hold (every platform but Windows today), refuses `NativeDirHold`, and its
+caller reads the files every time. Held by
+[`go/dirhold_windows_test.go`](go/dirhold_windows_test.go).
+
+**[WATCH-E1] `Exits` signals the end of one already verified process.** The
+caller supplies a held process occurrence from its launcher or peer binding.
+The source takes its own handle and signals once at process exit. Windows
+waits on the held `SYNCHRONIZE` object. Linux waits for readability on the
+held pidfd. macOS and BSD native sources use `EVFILT_PROC` with `NOTE_EXIT`
+when they can bind registration to the verified process occurrence. A source
+without an exact native facility, including Linux without pidfd, declares
+`none`. Its consumer relies on connection close. The source never reopens a
+process by PID, reads `/proc`, or waits on a timer. Cancellation and `Close`
+release the wait and its owned resources without signaling process exit.
+
 ## Recheck passes
 
 `watch.Recheck` is the one asynchronous recheck pass: a request returns at
@@ -218,6 +271,13 @@ The other rules are held by unit tests:
   implementation holds them.
 - WATCH-D1 and S1 in the `Dirs` tests named above. They depend on the
   running platform's notification call.
+- WATCH-D2 in [`go/dirsource_test.go`](go/dirsource_test.go).
+- WATCH-D3 in [`go/dirhold_windows_test.go`](go/dirhold_windows_test.go).
+- WATCH-S2 in [`go/dirs_polled_test.go`](go/dirs_polled_test.go) on every
+  platform, through a `\\localhost` administrative share in
+  [`go/remote_windows_test.go`](go/remote_windows_test.go) and through a
+  mounted 9p, NFS, SMB or FUSE folder in
+  [`go/remote_linux_test.go`](go/remote_linux_test.go).
 
 The listener tests above read the shared [U1 outage fixture](go/testdata/README.md):
 two outage/recovery cycles with a real-time observation deadline, one unavailable
@@ -229,6 +289,7 @@ the shared fixture when deadline sources exist in Python and C++.
 - `Gate`, `Recheck`, `Follow`, `Dirs`, `PollDeadline` and `DirsDeclared` exist in Go
   only. Python and C++ carry the listener (`Poll`, `Push`, `Settle`); their
   services wait in Go today.
+- `DirSource` exists in Go only, beside `Dirs`.
 
 ## Not built
 

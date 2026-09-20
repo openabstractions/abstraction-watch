@@ -119,11 +119,34 @@ type Probe struct {
 	Deadline func() time.Time
 }
 
+type parkedWaitKey struct{}
+
+// WithParkedWait marks a single validated IPC-A5 dispatch for WATCH-W5.
+// The dispatcher sets the mark after checking the kept local session and
+// the method's exact maximum. The parent still ends on session close or
+// receiver shutdown. budgetEnd is the expiry the dispatch assigns to this
+// wait from the caller's supplied budget. Zero leaves the wait undated.
+func WithParkedWait(ctx context.Context, budgetEnd time.Time) context.Context {
+	return context.WithValue(ctx, parkedWaitKey{}, budgetEnd)
+}
+
+// ParkedWaitBudget reads the dispatch's mark for the exact maximum wait.
+// The second result distinguishes an undated park from an ordinary wait.
+func ParkedWaitBudget(ctx context.Context, wait time.Duration) (time.Time, bool) {
+	if wait != MaxWait {
+		return time.Time{}, false
+	}
+	end, parked := ctx.Value(parkedWaitKey{}).(time.Time)
+	return end, parked
+}
+
 // Wait runs probe, and while it has nothing to say waits for an advance, the
 // wait's end or ctx. The generation is captured before each Read, so a change
 // landing between the read and the wait still wakes it (WATCH-W3). After the
 // wait expires Read runs once more; with nothing to say the outcome is
-// Unchanged. A wait of zero reads once and never takes a slot.
+// Unchanged. A wait of zero reads once and never takes a slot. A marked
+// maximum wait has no relative end. It reads once more at a named source
+// deadline or the caller's budget end and rechecks before returning.
 func (g *Gate) Wait(ctx context.Context, wait time.Duration, probe Probe) (Outcome, error) {
 	if wait < 0 || wait > MaxWait {
 		return Unchanged, ErrInvalidWait
@@ -131,15 +154,23 @@ func (g *Gate) Wait(ctx context.Context, wait time.Duration, probe Probe) (Outco
 	if probe.Read == nil || probe.Recheck == nil {
 		return Unchanged, errors.New("watch: a probe needs Read and Recheck")
 	}
+	budgetEnd, parked := ParkedWaitBudget(ctx, wait)
+	var end *time.Timer
+	switch {
+	case parked && !budgetEnd.IsZero():
+		end = time.NewTimer(time.Until(budgetEnd))
+	case !parked && wait > 0:
+		end = time.NewTimer(wait)
+	}
 	var timer <-chan time.Time
-	if wait > 0 {
-		t := time.NewTimer(wait)
-		defer t.Stop()
-		timer = t.C
+	if end != nil {
+		defer end.Stop()
+		timer = end.C
 	}
 	expired := wait == 0
 	held := false
 	rereadPast := false
+	var sourceEnd time.Time
 	defer func() {
 		if held {
 			<-g.slots
@@ -159,12 +190,29 @@ func (g *Gate) Wait(ctx context.Context, wait time.Duration, probe Probe) (Outco
 			return Failed, nil
 		}
 		readAt := time.Now()
+		if !sourceEnd.IsZero() && !readAt.Before(sourceEnd) {
+			expired = true
+		}
 		answer, e := probe.Read()
+		if e == nil {
+			e = probe.Recheck()
+		}
+		if parked {
+			if err := ctx.Err(); err != nil {
+				return Unchanged, err
+			}
+			if g.Failed() {
+				return Failed, nil
+			}
+		}
 		if e != nil {
 			return Unchanged, e
 		}
-		if e = probe.Recheck(); e != nil {
-			return Unchanged, e
+		if !expired && !sourceEnd.IsZero() && !time.Now().Before(sourceEnd) {
+			// The previous arm's deadline passed during an advance's read.
+			// Keep it for one final read that starts after the deadline.
+			expired = true
+			continue
 		}
 		if answer {
 			return Answered, nil
@@ -184,13 +232,23 @@ func (g *Gate) Wait(ctx context.Context, wait time.Duration, probe Probe) (Outco
 		var dueC <-chan time.Time
 		if probe.Deadline != nil {
 			at := probe.Deadline()
-			if at.After(time.Now()) {
+			now := time.Now()
+			if !sourceEnd.IsZero() && !now.Before(sourceEnd) {
+				expired = true
+				continue
+			}
+			sourceEnd = time.Time{}
+			if at.After(now) {
+				if parked {
+					sourceEnd = at
+				}
 				due = time.NewTimer(time.Until(at))
 				dueC = due.C
 			} else if !rereadPast && at.After(readAt) {
 				// The deadline crossed during Read/Recheck. Give the source one
-				// immediate pass; a stale unchanged deadline then waits normally.
+				// immediate pass. A parked wait ends after that pass.
 				rereadPast = true
+				expired = parked
 				continue
 			}
 		}

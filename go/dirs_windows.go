@@ -13,7 +13,7 @@ const DirsPlatformAPI = "ReadDirectoryChangesW"
 
 // What a watched directory reports, and what its parent reports for it.
 const (
-	watchedChanges = windows.FILE_NOTIFY_CHANGE_FILE_NAME | windows.FILE_NOTIFY_CHANGE_LAST_WRITE | windows.FILE_NOTIFY_CHANGE_SIZE
+	watchedChanges = windows.FILE_NOTIFY_CHANGE_FILE_NAME | windows.FILE_NOTIFY_CHANGE_DIR_NAME | windows.FILE_NOTIFY_CHANGE_ATTRIBUTES | windows.FILE_NOTIFY_CHANGE_SECURITY | windows.FILE_NOTIFY_CHANGE_LAST_WRITE | windows.FILE_NOTIFY_CHANGE_SIZE
 	parentChanges  = windows.FILE_NOTIFY_CHANGE_DIR_NAME
 )
 
@@ -30,16 +30,19 @@ const (
 // watched for directory renames: a completion on either that finds the handle
 // at another path ends the source with ErrRootGone (WATCH-D1).
 type directoryNotification struct {
-	mu      sync.Mutex
-	h       windows.Handle
-	port    windows.Handle
-	overlap windows.Overlapped
-	buffer  [4096]byte
-	filter  uint32
-	closed  bool
-	done    chan struct{}
+	mu        sync.Mutex
+	h         windows.Handle
+	port      windows.Handle
+	overlap   windows.Overlapped
+	buffer    [4096]byte
+	filter    uint32
+	closed    bool
+	done      chan struct{}
+	guardLost func([]byte) bool
 	// path is a watched directory's final path when it was opened.
 	path string
+	// leaves restricts immediate observation to the caller's named files.
+	leaves []string
 	// children are the watched directories inside a parent watch, which
 	// reports no changes of its own.
 	children []*directoryNotification
@@ -114,6 +117,18 @@ func (d *directoryNotification) moved() bool {
 }
 
 func Dirs(dirs, _ []string) (<-chan struct{}, func(), func() error, error) {
+	return watchDirectories(dirs, nil)
+}
+
+func nativeDirectoryEvents(dir string, files []string) (<-chan struct{}, func(), func() error, error) {
+	leaves := make([]string, 0, len(files))
+	for _, path := range files {
+		leaves = append(leaves, filepath.Base(path))
+	}
+	return watchDirectories([]string{dir}, leaves)
+}
+
+func watchDirectories(dirs []string, leaves []string) (<-chan struct{}, func(), func() error, error) {
 	if len(dirs) == 0 {
 		return nil, nil, nil, errors.New("no watched directory exists yet")
 	}
@@ -126,6 +141,7 @@ func Dirs(dirs, _ []string) (<-chan struct{}, func(), func() error, error) {
 		if err != nil {
 			continue
 		}
+		d.leaves = leaves
 		open, watched = append(open, d), append(watched, d)
 		go d.report(events)
 		parent := filepath.Dir(filepath.Clean(dir))
@@ -160,8 +176,12 @@ func Dirs(dirs, _ []string) (<-chan struct{}, func(), func() error, error) {
 			events.end(ErrRootGone)
 		}
 	}
+	return events.ch, closeDirectoryNotifications(open, events), events.cause, nil
+}
+
+func closeDirectoryNotifications(open []*directoryNotification, events *notices) func() {
 	var once sync.Once
-	return events.ch, func() {
+	return func() {
 		once.Do(func() {
 			for _, d := range open {
 				d.mu.Lock()
@@ -179,7 +199,15 @@ func Dirs(dirs, _ []string) (<-chan struct{}, func(), func() error, error) {
 			}
 			events.end(nil)
 		})
-	}, events.cause, nil
+	}
+}
+
+// relevantLeafChange keeps ambiguous DOS names as wake edges. The caller
+// revalidates the original files after the edge, including when a same-file
+// write arrived through an alias and a file-identity check alone would miss it.
+func (d *directoryNotification) relevantLeafChange(n uint32) bool {
+	return d.leaves == nil || n > uint32(len(d.buffer)) ||
+		guardedNameChanged(d.buffer[:n], d.leaves, func() bool { return true })
 }
 
 // report ends the shared notices with a cause when the directory handle fails
@@ -224,11 +252,19 @@ func (d *directoryNotification) report(events *notices) {
 			}
 			return
 		}
-		if !parent && d.moved() {
+		if d.guardLost != nil {
+			now, err := finalPath(d.h)
+			if err != nil || !strings.EqualFold(now, d.path) || n > uint32(len(d.buffer)) || d.guardLost(d.buffer[:n]) {
+				d.mu.Unlock()
+				events.end(ErrRootGone)
+				return
+			}
+		} else if !parent && d.moved() {
 			d.mu.Unlock()
 			events.end(ErrRootGone)
 			return
 		}
+		relevant := !parent && d.guardLost == nil && d.relevantLeafChange(n)
 		// Rearm while Close is excluded, then expose the notification. Changes
 		// after this read are buffered by Windows for the next request.
 		err = d.arm()
@@ -240,7 +276,9 @@ func (d *directoryNotification) report(events *notices) {
 			return
 		}
 		if !parent {
-			events.signal()
+			if relevant {
+				events.signal()
+			}
 			continue
 		}
 		for _, child := range d.children {

@@ -2,6 +2,20 @@
 
 Linked from [CONTRACT.md](CONTRACT.md)'s opening.
 
+## 2026-11-24: remote and FUSE folders are polled (WATCH-REMOTE-FILESYSTEMS)
+
+`DirSource` polls a folder on a remote or FUSE filesystem every
+`DefaultEvery` and declares `polled` (WATCH-S2). Redirected `%AppData%`,
+`\\wsl$` and NAS-hosted folders now see changes another machine makes. On
+a platform without directory notification `DirSource` polls every folder.
+`Dirs` and `DirsDeclared` are unchanged.
+
+## 2026-11-24: one call for a debounced folder watch (WATCH-DIRSOURCE)
+
+`DirSource` (WATCH-D2) is `Dirs` settled by `Settle` behind one
+`NewDirSource` call, with `Changes`, `Err`, `Close` and `Mechanism`. The
+config module's invalidation subscription sits on it. `Dirs` is unchanged.
+
 ## 2026-10-20: watch owns the service waiter (W1-07)
 
 The WATCH-* rules moved from the README to CONTRACT.md, which declares

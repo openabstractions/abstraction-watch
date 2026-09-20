@@ -17,3 +17,4 @@ Source = "https://github.com/openabstractions/abstraction-watch"
 
 [tool.setuptools]
 py-modules = ["abstraction_watch"]
+packages = ["abstraction.watch"]

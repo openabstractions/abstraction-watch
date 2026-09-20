@@ -13,6 +13,10 @@ import (
 
 const DirsPlatformAPI = "kqueue"
 
+func nativeDirectoryEvents(dir string, files []string) (<-chan struct{}, func(), func() error, error) {
+	return Dirs([]string{dir}, files)
+}
+
 func Dirs(dirs, files []string) (<-chan struct{}, func(), func() error, error) {
 	if len(dirs) == 0 {
 		return nil, nil, nil, errors.New("no watched directory exists yet")
