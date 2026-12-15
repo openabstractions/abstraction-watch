@@ -112,6 +112,10 @@ once more, and with nothing to answer the outcome is unchanged.
 returned. A recheck that refuses ends the wait with its refusal and no data,
 so authority withdrawn during a 30 s wait is answered as refused.
 
+**[WATCH-W5] A parked wait has no wait end.** A parked wait (IPC-A5) answers
+on change, on a deadline the source names (WATCH-H1), or when the session or
+the caller's budget ends. WATCH-W2's waiter bound counts it.
+
 **[WATCH-T1]** A source that can no longer observe ends with failed and a
 cause, exactly once. Every waiter wakes and is told failed, and so is every
 later wait; closed stays reserved for the consumer that closed it.
