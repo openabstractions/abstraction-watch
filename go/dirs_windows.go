@@ -121,7 +121,8 @@ func Dirs(dirs, _ []string) (<-chan struct{}, func(), func() error, error) {
 }
 
 func nativeDirectoryEvents(dir string, files []string) (<-chan struct{}, func(), func() error, error) {
-	leaves := make([]string, 0, len(files))
+	// No named files reports every change in dir.
+	var leaves []string
 	for _, path := range files {
 		leaves = append(leaves, filepath.Base(path))
 	}

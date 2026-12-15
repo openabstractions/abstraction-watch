@@ -4,7 +4,10 @@ import (
 	"context"
 	"errors"
 	"sync"
+	"sync/atomic"
 	"time"
+
+	"github.com/openabstractions/abstraction-identity/callwait"
 )
 
 // MaxWait is the longest wait a service observation accepts (WATCH-W1).
@@ -44,6 +47,7 @@ type Gate struct {
 	failed   bool
 	cause    error
 	slots    chan struct{}
+	charged  atomic.Int64
 }
 
 // NewGate makes a gate admitting at most waiters concurrent waits.
@@ -85,8 +89,22 @@ func (g *Gate) Cause() error {
 	return g.cause
 }
 
-// Waiting is how many waits hold a slot now.
-func (g *Gate) Waiting() int { return len(g.slots) }
+// Waiting is how many waits are waiting now, charged or holding a slot.
+func (g *Gate) Waiting() int { return len(g.slots) + int(g.charged.Load()) }
+
+// Slots is how many waits hold a slot now.
+func (g *Gate) Slots() int { return len(g.slots) }
+
+// heldSlots and chargedWaiting count this process's waits across every gate:
+// those holding a slot, and charged ones holding none.
+var heldSlots, chargedWaiting atomic.Int64
+
+// Waits reports this process's waits across every gate: held is how many
+// hold a slot, charged how many are charged waits holding none.
+func Waits() (held, charged int) { return int(heldSlots.Load()), int(chargedWaiting.Load()) }
+
+// Charged is how many charged waits are waiting now; they hold no slot.
+func (g *Gate) Charged() int { return int(g.charged.Load()) }
 
 // Failed reports whether the gate has ended.
 func (g *Gate) Failed() bool {
@@ -120,6 +138,13 @@ type Probe struct {
 }
 
 type parkedWaitKey struct{}
+
+// ChargedWait reports whether ctx belongs to a wait its caller's request bytes
+// count: a received call that reports its charged wait has begun.
+func ChargedWait(ctx context.Context) bool {
+	w, ok := ctx.Value(callwait.Key{}).(callwait.Charged)
+	return ok && w.ChargedWait()
+}
 
 // WithParkedWait marks a single validated IPC-A5 dispatch for WATCH-W5.
 // The dispatcher sets the mark after checking the kept local session and
@@ -155,6 +180,7 @@ func (g *Gate) Wait(ctx context.Context, wait time.Duration, probe Probe) (Outco
 		return Unchanged, errors.New("watch: a probe needs Read and Recheck")
 	}
 	budgetEnd, parked := ParkedWaitBudget(ctx, wait)
+	charged := false
 	var end *time.Timer
 	switch {
 	case parked && !budgetEnd.IsZero():
@@ -172,8 +198,12 @@ func (g *Gate) Wait(ctx context.Context, wait time.Duration, probe Probe) (Outco
 	rereadPast := false
 	var sourceEnd time.Time
 	defer func() {
-		if held {
+		if held && charged {
+			g.charged.Add(-1)
+			chargedWaiting.Add(-1)
+		} else if held {
 			<-g.slots
+			heldSlots.Add(-1)
 		}
 	}()
 	for {
@@ -193,9 +223,22 @@ func (g *Gate) Wait(ctx context.Context, wait time.Duration, probe Probe) (Outco
 		if !sourceEnd.IsZero() && !readAt.Before(sourceEnd) {
 			expired = true
 		}
-		answer, e := probe.Read()
-		if e == nil {
-			e = probe.Recheck()
+		var answer bool
+		var e error
+		pass := func() bool {
+			answer, e = probe.Read()
+			if e == nil {
+				e = probe.Recheck()
+			}
+			return answer || e != nil || expired
+		}
+		// A woken charged wait reads under its call's place.
+		if p, ok := ctx.Value(callwait.Key{}).(callwait.Placed); ok && held && charged {
+			if err := p.Placed(pass); err != nil {
+				return Unchanged, err
+			}
+		} else {
+			pass()
 		}
 		if parked {
 			if err := ctx.Err(); err != nil {
@@ -220,10 +263,23 @@ func (g *Gate) Wait(ctx context.Context, wait time.Duration, probe Probe) (Outco
 		if expired {
 			return Unchanged, nil
 		}
+		// The mark is read on every pass: a wait whose charge ended takes a
+		// counted slot from here on.
+		if held && charged && !ChargedWait(ctx) {
+			held, charged = false, false
+			g.charged.Add(-1)
+			chargedWaiting.Add(-1)
+		}
+		if !held && ChargedWait(ctx) {
+			held, charged = true, true
+			g.charged.Add(1)
+			chargedWaiting.Add(1)
+		}
 		if !held {
 			select {
 			case g.slots <- struct{}{}:
 				held = true
+				heldSlots.Add(1)
 			default:
 				return Busy, nil
 			}

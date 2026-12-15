@@ -2,4 +2,7 @@ module github.com/openabstractions/abstraction-watch/go
 
 go 1.25.0
 
-require golang.org/x/sys v0.47.0
+require (
+	github.com/openabstractions/abstraction-identity v0.9.0
+	golang.org/x/sys v0.47.0
+)

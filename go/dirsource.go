@@ -23,7 +23,8 @@ type DirSource struct {
 // NativeDirEvents arms a local directory notification before returning. It
 // delivers changes immediately, so sustained writes cannot defer observation.
 // The caller owns recovery when the returned channel closes or no native
-// source is available. files names the leaves relevant to the observer.
+// source is available. files names the leaves relevant to the observer; with
+// none, every change in dir is reported.
 func NativeDirEvents(dir string, files []string) (<-chan struct{}, func(), error) {
 	if DirsPlatformAPI == "" || polledDir(dir) {
 		return nil, nil, errors.New("the directory has no native notification")

@@ -102,6 +102,8 @@ wait of zero reads once and takes no waiter slot.
 
 **[WATCH-W2]** Waiters are bounded per gate. The waiter beyond the bound is
 refused at once, never queued, and the service answers it as unavailable.
+A wait whose call its caller's request bytes already count (identity IPC-D7) takes no
+waiter slot; its bound is that charge.
 
 **[WATCH-W3]** The gate is armed before every read. An advance after a read,
 including one landing before the waiter starts to wait, wakes it; no change
